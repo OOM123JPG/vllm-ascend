@@ -988,7 +988,13 @@ class AscendSFAImpl(MLAAttentionImpl):
             "use_index_cache",
         ) or _has_shared_indexer_layers(config_candidates)
         self.use_index_cache = self.skip_topk or index_cache_enabled
-        self._is_mtp_layer = is_mtp_layer(hf_config, self.layer_name)
+        text_num_hidden_layers = getattr(hf_text_config, "num_hidden_layers", None)
+        mtp_layer_cfg = (
+            hf_text_config
+            if isinstance(text_num_hidden_layers, int) and not isinstance(text_num_hidden_layers, bool)
+            else hf_config
+        )
+        self._is_mtp_layer = is_mtp_layer(mtp_layer_cfg, self.layer_name)
         self.skip_indexer_pre_process = self.skip_topk and not self._is_mtp_layer
         self.has_indexer = self.indexer is not None
         if not self.has_indexer and not self.skip_topk:

@@ -107,7 +107,11 @@ def _resample_kernel(
                 tl.store(local_mass_ptr + req_idx * local_mass_stride + block_idx, block_sumexp)
             else:
                 target_lse = tl.load(target_rejected_logsumexp_ptr + req_idx)
-                target_log_probs = target_block_logits - target_lse
+                target_log_probs = tl.where(
+                    (target_block_logits > float("-inf")) & (target_lse > float("-inf")),
+                    target_block_logits - target_lse,
+                    float("-inf"),
+                )
                 if USE_BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
                     # block residual: max(p_tau * M_b - M_s, 0).
                     log_p_tau = tl.load(cumulative_log_p_ptr + resample_token_idx - 1, mask=resample_idx > 0, other=0.0)
@@ -125,7 +129,11 @@ def _resample_kernel(
                     ).to(tl.float32)
                     draft_block_logits = draft_block_logits / temperature
                     draft_lse = tl.load(draft_rejected_logsumexp_ptr + req_idx)
-                    draft_prob = tl.exp(draft_block_logits - draft_lse)
+                    draft_prob = tl.where(
+                        (draft_block_logits > float("-inf")) & (draft_lse > float("-inf")),
+                        tl.exp(draft_block_logits - draft_lse),
+                        0.0,
+                    )
                     # NPU: upstream #46665 computes this residual in log space
                     # with tldevice.log1p(-ratio); that extern is unavailable
                     # on triton-ascend, and this kernel works in mass space.
@@ -261,9 +269,11 @@ def _categorical_finalize_kernel(
         block_ids,
         PADDED_NUM_BLOCKS,
     )
-    selected_block = tl.minimum(tl.min(candidate_blocks, axis=0), num_blocks - 1)
+    last_nonzero_block = tl.max(tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0), axis=0)
+    cand_block = tl.min(candidate_blocks, axis=0)
+    selected_block = tl.where(cand_block < num_blocks, cand_block, last_nonzero_block)
     block_prefix_before = tl.sum(tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0), axis=0)
-    remaining_threshold = global_threshold - block_prefix_before
+    remaining_threshold = tl.maximum(global_threshold - block_prefix_before, 0.0)
 
     # Rebuild token masses only for the selected block.
     block_offsets = tl.arange(0, BLOCK_SIZE)
@@ -295,7 +305,11 @@ def _categorical_finalize_kernel(
         target_block_logits,
         float("-inf"),
     )
-    target_log_probs = residual_target_logits - target_lse
+    target_log_probs = tl.where(
+        (residual_target_logits > float("-inf")) & (target_lse > float("-inf")),
+        residual_target_logits - target_lse,
+        float("-inf"),
+    )
     if USE_BLOCK_VERIFICATION and HAS_DRAFT_LOGITS:
         log_p_tau = tl.load(
             cumulative_log_p_ptr + resample_token_idx - 1,
@@ -315,7 +329,11 @@ def _categorical_finalize_kernel(
         draft_lse = tl.load(
             draft_rejected_logsumexp_ptr + req_idx, mask=is_random_residual & has_total_mass, other=0.0
         ).to(tl.float32)
-        draft_prob = tl.exp(draft_block_logits - draft_lse)
+        draft_prob = tl.where(
+            (draft_block_logits > float("-inf")) & (draft_lse > float("-inf")),
+            tl.exp(draft_block_logits - draft_lse),
+            0.0,
+        )
         residual_token_mass = tl.maximum(target_prob - draft_prob, 0.0)
     else:
         residual_token_mass = tl.where(token_ids != rejected_draft_token, target_prob, 0.0)
@@ -334,9 +352,31 @@ def _categorical_finalize_kernel(
     fallback_offset = tl.max(tl.where(valid_token_mask & (token_mass > 0.0), block_offsets, 0), axis=0)
     selected_offset = tl.where(selected_offset < BLOCK_SIZE, selected_offset, fallback_offset)
 
-    categorical_token = selected_block * BLOCK_SIZE + selected_offset
-    zero_mass_fallback = tl.where(has_total_mass, selected_block * BLOCK_SIZE, 0)
-    categorical_token = tl.where(has_selected_block_mass, categorical_token, zero_mass_fallback)
+    categorical_token = tl.minimum(selected_block * BLOCK_SIZE + selected_offset, vocab_size - 1).to(tl.int64)
+    needs_argmax_fallback = is_random & (~(has_total_mass & has_selected_block_mass))
+    if needs_argmax_fallback:
+        # Cold fallback when residual mass underflows to zero (e.g. a sharp
+        # single-token post-top_p distribution where fp32 target_prob ==
+        # draft_prob == 1.0): scan target_logits for the exact target argmax
+        # instead of emitting token 0 (<bos>), keeping zero hot-path cost.
+        best_max = tl.full((), float("-inf"), tl.float32)
+        best_token = tl.full((), 0, tl.int64)
+        for block_idx in tl.range(0, num_blocks):
+            fb_offsets = block_idx * BLOCK_SIZE + block_offsets
+            fb_mask = fb_offsets < vocab_size
+            fb_logits = tl.load(
+                target_logits_ptr + resample_token_idx * target_logits_stride + fb_offsets,
+                mask=fb_mask,
+                other=float("-inf"),
+            ).to(tl.float32)
+            fb_logits = tl.where(fb_logits != fb_logits, float("-inf"), fb_logits)
+            fb_max = tl.max(fb_logits, axis=0)
+            fb_argmax = tl.argmax(fb_logits, axis=0)
+            fb_token = (block_idx * BLOCK_SIZE + fb_argmax).to(tl.int64)
+            is_better = fb_max > best_max
+            best_max = tl.where(is_better, fb_max, best_max)
+            best_token = tl.where(is_better, fb_token, best_token)
+        categorical_token = best_token
     sampled_token = tl.where(is_greedy_bonus, greedy_sampled_token, categorical_token)
 
     # Greedy rejection already wrote the target argmax in the verification kernel.
